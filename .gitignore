@@ -1,0 +1,6 @@
+﻿venv/
+__pycache__/
+*.pyc
+.env
+ad_studio_pro.db
+generated_images/
