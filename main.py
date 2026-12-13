@@ -1,9 +1,17 @@
 import hashlib
+import os
 from contextlib import asynccontextmanager
-# جديد: استيراد datetime و timezone؛ ضفناه لنقارن تاريخ انتهاء الصلاحية مع الوقت الحالي UTC
 from datetime import datetime, timezone
+from uuid import uuid4
+
 from fastapi import Depends, FastAPI, HTTPException, status
+# جديد: استيراد CORSMiddleware للسماح لتطبيق Flutter بالاتصال بالسيرفر بدون حظر المتصفح
+from fastapi.middleware.cors import CORSMiddleware
+# جديد: استيراد StaticFiles لعرض الصور المحفوظة عبر روابط HTTP مباشرة للتطبيق
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
+
+from ai_service import generate_image_file
 from database import Base, SessionLocal, engine
 from models import FinancialAuditLog, ImageGenerationLog, PaletteAccess, User
 from schemas import (
@@ -14,8 +22,6 @@ from schemas import (
     UserCreate,
     UserResponse,
 )
-from uuid import uuid4
-from ai_service import generate_image_file
 
 
 @asynccontextmanager
@@ -25,6 +31,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Ad Generation AI Backend", lifespan=lifespan)
+
+# جديد: تفعيل CORS للسماح للواجهات الأمامية (مثل Flutter Web/Mobile) بالتواصل مع الـ API
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # أثناء التطوير نسمح بكل المصادر؛ لاحقاً نحدد دومين التطبيق فقط
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# جديد: التأكد من وجود مجلد الصور وربطه بمسار /generated_images ليعرضه التطبيق
+IMAGES_DIR = "generated_images"
+os.makedirs(IMAGES_DIR, exist_ok=True)
+app.mount("/generated_images", StaticFiles(directory=IMAGES_DIR), name="generated_images")
 
 
 def get_db():
@@ -95,10 +115,8 @@ def generate_image(
             detail="المستخدم غير موجود.",
         )
 
-    
-
-
-    # جديد: فحص صلاحية الباليت؛ ضفناه لمنع استخدام باليت غير مفعّلة أو غير ممنوحة للمستخدم
+    # تعديل: وضع فحص الصلاحية وتاريخ الانتهاء معاً داخل شرط وجود palette_name
+    # حتى لا يضرب خطأ UnboundLocalError إذا أرسل المستخدم طلباً بدون باليت
     if payload.palette_name:
         access = (
             db.query(PaletteAccess)
@@ -110,65 +128,72 @@ def generate_image(
             .first()
         )
         if not access:
-            # 403 Forbidden: المستخدم معروف لكن ممنوع من استخدام هذه الباليت
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="لا تملك صلاحية استخدام هذه الباليت.",
             )
 
-    # جديد: فحص تاريخ انتهاء الصلاحية؛ ضفناه لنرفض الباليت إذا انتهى وقتها
-    if access.expires_at is not None:
-        expires_at_utc = (
-            access.expires_at
-            if access.expires_at.tzinfo is not None
-            else access.expires_at.replace(tzinfo=timezone.utc)
-        )
-        if expires_at_utc <= datetime.now(timezone.utc):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="انتهت صلاحية هذه الباليت.",
+        # فحص تاريخ انتهاء الصلاحية بأمان بعد التأكد أن access موجود
+        if access.expires_at is not None:
+            expires_at_utc = (
+                access.expires_at
+                if access.expires_at.tzinfo is not None
+                else access.expires_at.replace(tzinfo=timezone.utc)
             )
-# جديد: فحص كفاية الرصيد وخصم التكلفة؛ ضفناه ليكون للتوليد تكلفة حقيقية بدل الخصم الوهمي
+            if expires_at_utc <= datetime.now(timezone.utc):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="انتهت صلاحية هذه الباليت.",
+                )
+
+    # فحص كفاية الرصيد قبل بدء التوليد
     cost = 1
     if user.credits < cost:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
             detail="رصيدك غير كافٍ لتوليد الصورة.",
         )
-                
 
-        file_stem = uuid4().hex
+    # تعديل: تصحيح المسافات (Indentation) لجميع الأسطر التالية لتكون بمستوى واحد سليم
+    file_stem = uuid4().hex
 
-        try:
-            image_path = generate_image_file(
-                prompt=payload.prompt,
-                palette_name=payload.palette_name,
-                file_stem=file_stem,
-            )
-        except Exception as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"فشل توليد الصورة من خدمة الذكاء الاصطناعي: {exc}",
-            )
-    # جديد: خصم النقاط من رصيد المستخدم قبل حفظ السجلات
-            user.credits -= cost
-            audit_log = FinancialAuditLog(
-            user_id=user.id,
-            amount=cost,
-            balance_after=user.credits,
-            reason=f"توليد صورة ({file_stem})",
-        )
-        db.add(audit_log)    
-        log_entry = ImageGenerationLog(
-            user_id=user.id,
+    try:
+        image_path = generate_image_file(
             prompt=payload.prompt,
             palette_name=payload.palette_name,
-            image_url=image_path,
-            status="completed",
-            )
-        db.add(log_entry)
-        db.commit()
-        db.refresh(log_entry)
-        return log_entry          
+            file_stem=file_stem,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"فشل توليد الصورة من خدمة الذكاء الاصطناعي: {exc}",
+        )
 
-    
+    # جديد: توحيد شكل مسار الصورة ليصبح رابط ويب نظيف يبدأ بـ /generated_images/
+    # (يعالج مشكلة الشرطة المائلة العكسية \ في نظام Windows)
+    normalized_path = image_path.replace("\\", "/")
+    if not normalized_path.startswith("/"):
+        normalized_path = f"/{normalized_path}"
+
+    # خصم النقاط وتسجيل الحركة المالية
+    user.credits -= cost
+    audit_log = FinancialAuditLog(
+        user_id=user.id,
+        amount=cost,
+        balance_after=user.credits,
+        reason=f"توليد صورة ({file_stem})",
+    )
+    db.add(audit_log)
+
+    # تسجيل عملية التوليد في قاعدة البيانات
+    log_entry = ImageGenerationLog(
+        user_id=user.id,
+        prompt=payload.prompt,
+        palette_name=payload.palette_name,
+        image_url=normalized_path,
+        status="completed",
+    )
+    db.add(log_entry)
+    db.commit()
+    db.refresh(log_entry)
+    return log_entry
